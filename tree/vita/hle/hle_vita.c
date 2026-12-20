@@ -82,7 +82,12 @@ const char *vita_mem_line(void)
              (int)(mi.uordblks >> 10));
     return b;
 }
-unsigned int sceUserMainThreadStackSize = 1 * 1024 * 1024;
+/* the main thread's stack; --stack carve takes the guest threads' host stacks from it, so a build that uses carve
+   sets VITA_MAIN_STACK_MB (hle_defines) to the guest stacks it needs + its own frames */
+#ifndef VITA_MAIN_STACK_MB
+#define VITA_MAIN_STACK_MB 1
+#endif
+unsigned int sceUserMainThreadStackSize = VITA_MAIN_STACK_MB * 1024 * 1024;
 
 _Static_assert(offsetof(ucontext_t, vfp) == 40 && offsetof(ucontext_t, fpscr) == 104 &&
                offsetof(ucontext_t, uc_stack) == 112, "vita_ucontext.S layout");
@@ -313,9 +318,52 @@ static size_t stack_clamp(size_t size)
 }
 
 #define STACK_PAINT 0xA5u
-static int stack_memblock;                  /* --stack memblock: host stacks are sceKernelAllocMemBlock blocks */
+/* --stack memblock: host stacks are sceKernelAllocMemBlock blocks; --stack carve: they are carved from the stack of
+   the thread that asks for them. Why carve: the kernel checks sp against the calling thread's own stack on a system
+   call, so a coroutine running on the asm backend (vita_ucontext.S, no SceFiber) crashes at its first system call
+   when its stack came from memalign or a memory block; a stack inside the thread's own stack passes. (SceFiber
+   registers its stack with the kernel, so the fiber backend works with any of the three.) */
+enum { STACK_MEMALIGN, STACK_MEMBLOCK, STACK_CARVE };
+static int stack_memblock;
+#define CARVE_THREADS 4
+#define CARVE_RESERVE (256u << 10)          /* the thread's own frames, above the carved stacks */
+static struct { SceUID th; uint8_t *cur, *end; } carve_tab[CARVE_THREADS];
+static void *stack_carve(size_t size)
+{
+    SceUID me = sceKernelGetThreadId();
+    int i;
+    for (i = 0; i < CARVE_THREADS && carve_tab[i].th && carve_tab[i].th != me; i++) ;
+    if (i == CARVE_THREADS) return NULL;
+    if (!carve_tab[i].th) {                 /* first request of this thread: its stack from the bottom up */
+        SceKernelThreadInfo ti;
+        memset(&ti, 0, sizeof ti);
+        ti.size = sizeof ti;
+        if (sceKernelGetThreadInfo(me, &ti) < 0 || ti.stackSize <= (int)CARVE_RESERVE) return NULL;
+        uint8_t *lo = (uint8_t *)ti.stack, *sp = (uint8_t *)__builtin_frame_address(0);
+        uint8_t *end = lo + ti.stackSize - CARVE_RESERVE;
+        if (sp - (64u << 10) < end) end = sp - (64u << 10);   /* never into frames already in use */
+        if (end <= lo) return NULL;
+        carve_tab[i].th = me;
+        carve_tab[i].cur = (uint8_t *)(((uintptr_t)lo + 15u) & ~(uintptr_t)15u);
+        carve_tab[i].end = end;
+        LOG("vita stacks: thread %08x carves guest stacks from %u KB of its stack\n", (unsigned)me,
+            (unsigned)((end - lo) >> 10));
+    }
+    size = (size + 15u) & ~(size_t)15u;
+    if ((size_t)(carve_tab[i].end - carve_tab[i].cur) < size) return NULL;
+    void *p = carve_tab[i].cur;
+    carve_tab[i].cur += size;
+    return p;
+}
 static void *stack_raw(size_t size, int memblock)
 {
+    if (memblock == STACK_CARVE) {
+        void *p = stack_carve(size);
+        if (p) return p;
+        LOG("vita stacks: no room to carve %u KB from this thread's stack: memalign instead%s\n", (unsigned)(size >> 10),
+            vita_uc_backend ? "" : " (asm backend: a system call from this stack will crash)");
+        return memalign(16, size);
+    }
     if (!memblock) return memalign(16, size);
     SceUID uid = sceKernelAllocMemBlock("ps2rc_stack", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, (size + 4095u) & ~4095u, NULL);
     void *b = NULL;
@@ -637,8 +685,10 @@ static void early_note(const char *s)                       /* before the log is
 
 /* context self-tests (P2 diagnosis, attempt 3): from the thread, one step at a time with a note in early.txt before
    and after each (sceIo from the thread only): T1 fiber nop, T2 fiber + sceIo (memalign stack), T3 fiber + sceIo
-   (memblock stack), T4 asm nop, T5 asm + float/snprintf, T6 asm + sceIo. A crash leaves "Tn begin" as the last line.
-   --selftest-ctx N runs the first N (default 6; 0 = none). Each: two resumes; d8 / FPSCR of the caller must survive. */
+   (memblock stack), T4 asm nop, T5 asm + float/snprintf, T6 asm + sceIo, T7 asm + sceIo on a stack carved from the
+   thread's own stack (--stack carve), T8 fiber + sceIo on a carved stack. A crash leaves "Tn begin" as the last
+   line. --selftest-ctx N runs the first N (default 6; 0 = none). Each: two resumes; d8 / FPSCR of the caller must
+   survive. */
 static ucontext_t st_main, st_co;
 static volatile int st_step, st_mode;
 static volatile double st_val = 0.5;
@@ -660,7 +710,8 @@ static int selftest_ctx_n = 6;
 static void ctx_test(int n, int backend, int memblock, int mode)
 {
     char b[160];
-    snprintf(b, sizeof b, "T%d begin: %s, %s stack, %s\n", n, backend ? "fiber" : "asm", memblock ? "memblock" : "memalign",
+    snprintf(b, sizeof b, "T%d begin: %s, %s stack, %s\n", n, backend ? "fiber" : "asm",
+             memblock == STACK_CARVE ? "carved" : memblock ? "memblock" : "memalign",
              mode == 0 ? "nop" : mode == 1 ? "float+snprintf" : "float+snprintf+sceIo");
     early_note(b);
     int keep_backend = vita_uc_backend;
@@ -693,8 +744,9 @@ static void ctx_test(int n, int backend, int memblock, int mode)
 }
 static void ctx_selftest(void)
 {
-    static const int t[6][3] = {{1, 0, 0}, {1, 0, 2}, {1, 1, 2}, {0, 0, 0}, {0, 0, 1}, {0, 0, 2}};
-    for (int i = 0; i < selftest_ctx_n && i < 6; i++) ctx_test(i + 1, t[i][0], t[i][1], t[i][2]);
+    static const int t[8][3] = {{1, 0, 0}, {1, 0, 2}, {1, 1, 2}, {0, 0, 0}, {0, 0, 1}, {0, 0, 2},
+                                {0, STACK_CARVE, 2}, {1, STACK_CARVE, 2}};
+    for (int i = 0; i < selftest_ctx_n && i < 8; i++) ctx_test(i + 1, t[i][0], t[i][1], t[i][2]);
     hle_plat_log_flush();
 }
 
@@ -773,7 +825,10 @@ int main(void)
         else if (!strcmp(argv[i], "--prof-summary") && i + 1 < argc) hle_pz_opt_summary_s = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prof-summary-ms") && i + 1 < argc) hle_pz_opt_summary_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) vita_uc_backend = strcmp(argv[++i], "asm") != 0;
-        else if (!strcmp(argv[i], "--stack") && i + 1 < argc) stack_memblock = !strcmp(argv[++i], "memblock");
+        else if (!strcmp(argv[i], "--stack") && i + 1 < argc) {
+            const char *m = argv[++i];
+            stack_memblock = !strcmp(m, "memblock") ? STACK_MEMBLOCK : !strcmp(m, "carve") ? STACK_CARVE : STACK_MEMALIGN;
+        }
         else if (!strcmp(argv[i], "--selftest-ctx") && i + 1 < argc) selftest_ctx_n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--heartbeat-ms") && i + 1 < argc) heartbeat_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--present-every") && i + 1 < argc) vita_present_every = atoi(argv[++i]);
@@ -835,7 +890,8 @@ int main(void)
         int rc = sceSysmoduleLoadModule(SCE_SYSMODULE_FIBER);
         char b[96];
         snprintf(b, sizeof b, "SceFiber module load %08x; backend %s, stacks %s\n", (unsigned)rc,
-                 vita_uc_backend ? "fiber" : "asm", stack_memblock ? "memblock" : "memalign");
+                 vita_uc_backend ? "fiber" : "asm",
+                 stack_memblock == STACK_CARVE ? "carve" : stack_memblock ? "memblock" : "memalign");
         early_note(b);
         LOG("%s", b);
     }
