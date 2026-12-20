@@ -6,7 +6,8 @@
   hle_set       steps 2-3 of mk/build.sh (target host's module subdirs, as the device build was made from) + the Vita
                 layer: platform, device layer, services, audio, final Vita copies, the inputs of a developer
                 profile, bind --fidst, runtime headers
-  compile       generated units and HLE units (the profile's flags) in one memory-capped pool
+  compile       generated units and HLE units (the profile's flags) in one memory-capped pool; with --pgo generate /
+                --pgo-use the GCC profile flags of pgo.py on both
   link          p22y link line + section ordering + velf_pad check / relink
   self          vita-elf-create -e module_config.yml, vita-make-fself -c -s
 """
@@ -20,6 +21,7 @@ import subprocess
 import sys
 
 from . import SRC, VITA
+from . import pgo as pgomod
 from . import toolchain as tcm
 from . import velfpad
 
@@ -98,6 +100,7 @@ class VitaBuild:
         return pk, sh, prof
 
     vprof_base = "public"
+    pgo = None                                            # None, ("generate",) or ("use", [pgo.bin, ...])
 
     # --- 1. generated units ------------------------------------------------------------------------------------
     def prepare_gen(self, trans, modules_dir, vu0d_inc):
@@ -243,6 +246,16 @@ class VitaBuild:
         hflags = list(self.vp["hle_cflags"]) + ["-D" + d for d in self.vp["hle_defines"]]
         if getattr(self, "debug_prefix_map", None):        # developer: DWARF paths as another build dir's
             hflags.append("-fdebug-prefix-map=%s=%s" % (os.path.abspath(b), self.debug_prefix_map))
+        if self.pgo:                                        # GCC PGO: both the generated and the HLE units
+            if self.pgo[0] == "use":
+                try:
+                    n = pgomod.install(self.pgo[1], b, self.sdk, self.p.log)
+                except pgomod.PgoError as e:
+                    raise BuildError("pgo", str(e))
+                self.p.log("pgo: %d .gcda files installed (use build)" % n)
+            extra = pgomod.GENERATE if self.pgo[0] == "generate" else pgomod.USE
+            gflags += extra
+            hflags += extra
         stamp_path = os.path.join(b, "obj", "stamps.json")
         stamps = json.load(open(stamp_path)) if os.path.exists(stamp_path) else {}
         jobs, keys = [], {}
@@ -269,9 +282,11 @@ class VitaBuild:
         todo = []
         for k, argv, cwd, log, size in jobs:
             src = argv[argv.index("-c") + 1]
-            key = hashlib.sha256(json.dumps([argv, sha(os.path.join(cwd, src)), hdr[k.split("/")[0]]]).encode()
-                                 ).hexdigest()
             out = os.path.join(cwd, argv[argv.index("-o") + 1])
+            gcda = os.path.splitext(out)[0] + ".gcda"         # a use build: the unit's profile is an input too
+            prof = sha(gcda) if self.pgo and self.pgo[0] == "use" and os.path.exists(gcda) else None
+            parts = [argv, sha(os.path.join(cwd, src)), hdr[k.split("/")[0]]] + ([prof] if prof else [])
+            key = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
             keys[k] = key
             if stamps.get(k) == key and os.path.exists(out):
                 continue
@@ -335,7 +350,8 @@ class VitaBuild:
 
         def run(extra):
             argv = [self.sdk.gcc] + self.arch + ["-Wl,-q", "-Wl,-Map,ps2rc_vita.map"] + lx + \
-                ["-o", "ps2rc_vita.elf"] + objs + extra + list(self.vp.get("libs_pre", [])) + self.link_cfg["libs"]
+                ["-o", "ps2rc_vita.elf"] + objs + extra + list(self.vp.get("libs_pre", [])) + self.link_cfg["libs"] + \
+                (pgomod.LINK_GENERATE if self.pgo and self.pgo[0] == "generate" else [])
             if os.path.exists(log):
                 os.remove(log)
             return tcm.run(argv, ld, log)

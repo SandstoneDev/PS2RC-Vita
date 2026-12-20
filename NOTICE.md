@@ -18,6 +18,8 @@ each part's licence text in `licenses/vitasdk/` and the source offer of section
   are not part of any build.
 - **libgcc** (GCC's runtime library, linked into PS Vita builds): GPL-3.0 with the GCC
   Runtime Library Exception: no condition on the programs built with it.
+- **libgcov** (GCC's profiling runtime, linked only into a PGO training build made with
+  `--pgo-generate`): GPL-3.0 with the GCC Runtime Library Exception, as libgcc.
 - **newlib** (the C library linked into PS Vita builds): the licences listed in its
   `COPYING.NEWLIB`, shipped with the toolchain.
 - **pthread-embedded** (`libpthread.a`, linked into PS Vita builds): GNU LGPL 2.1 or

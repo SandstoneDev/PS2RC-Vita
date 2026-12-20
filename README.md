@@ -157,6 +157,13 @@ pack) and `tree/vita` (the PS Vita platform layer).
 
    `python convert.py --help` lists the options.
 
+5. Optional, for a faster build: **profile-guided compilation (PGO)** in two steps. `--pgo-generate` makes an
+   instrumented training build (bigger and slower). Play it with `--max-seconds N` in `args.txt` so the run ends
+   through the runtime's own exit, which writes `pgo.bin` in the data folder; copy that file to the PC. Then build
+   again with `--pgo-use <pgo.bin>` (repeat the option to merge several training runs). Use the same disc, profile
+   and converter version as the training build, and train again after any change to the code: functions that
+   changed build without a profile. `pgo.bin` comes from your own game: like every build file, it stays on your PC.
+
 ## Layout
 
 | Path | What it is |

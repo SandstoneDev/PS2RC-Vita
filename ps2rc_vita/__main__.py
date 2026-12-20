@@ -9,6 +9,10 @@
   --no-disc-art                         empty LiveArea slots keep the converter's own art (default: the pack's
                                         suggested pictures of your own disc, as in the window)
   --jobs N, --audio all|min|none, --no-disc, --stop-after STEP, --restart, --estimate
+  --pgo-generate                        GCC profile-guided build, step 1: an instrumented (slower) training build that
+                                        writes <data root>pgo.bin when a run ends through the runtime's own exit
+  --pgo-use FILE                        step 2: build with the counts of that training run (repeat for several runs:
+                                        merged with gcov-tool); same disc, profile and converter as the training build
 """
 import argparse
 import os
@@ -43,6 +47,10 @@ def main(argv=None):
     ap.add_argument("--estimate", dest="estimate_only", action="store_true")
     ap.add_argument("--folder")
     ap.add_argument("--debug-prefix-map", help=argparse.SUPPRESS)   # developer: DWARF build dir of another build
+    ap.add_argument("--pgo-generate", action="store_true",
+                    help="PGO step 1: instrumented training build (writes pgo.bin in the data root at exit)")
+    ap.add_argument("--pgo-use", action="append", metavar="FILE",
+                    help="PGO step 2: build with the counts of a training run's pgo.bin (repeat to merge runs)")
     ap.add_argument("--install", metavar="HOST[:PORT]",
                     help="after the conversion, send the data + app to the Vita over VitaShell FTP (default port 1337)")
     a = ap.parse_args(argv)
