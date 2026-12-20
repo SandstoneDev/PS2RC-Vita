@@ -102,10 +102,11 @@ static int q_clear(uint32_t rgba, int color, int depth, float zv)
     return 0;
 }
 static uint64_t gx_frames, gx_draws2d, gx_draws3d, gx_tex_made, gx_tex_fail, gx_skip;
+static uint64_t gx_tex_retry_ok;                             /* textures made on a later try after a failure */
 
 /* ------------------------------------------------------------------ textures: raster -> gxv handle */
 #define GT_MAX 8192
-static struct { uint32_t raster; const uint8_t *rgba; int w, h, handle; } gt[GT_MAX];
+static struct { uint32_t raster; const uint8_t *rgba; int w, h, handle; uint64_t fail_frame; } gt[GT_MAX];
 static int gt_n;
 static uint32_t gt_gen = 1;                                  /* bumped at every gxv texture destroy (vita_gx_tex cache) */
 /* (measured: driving through the city 15-16 fps; the w3d hook's texture stage 1.3-1.5 -> 2.7-5.5 ms/frame and the
@@ -170,7 +171,11 @@ static int gx_texture(const Tex *t)
         for (i = 0; i < gt_n; i++) if (gt[i].raster == t->raster) break;
     }
     if (i < gt_n) gti[gx] = i + 1;
-    if (i < gt_n && gt[i].rgba == t->rgba && gt[i].w == t->w && gt[i].h == t->h) return gt[i].handle;
+    /* a texture that failed (no texture memory) is tried again once per frame, not kept untextured until its raster
+       changes: memory freed meanwhile (destroyed or evicted textures) makes it on the next frame */
+    if (i < gt_n && gt[i].rgba == t->rgba && gt[i].w == t->w && gt[i].h == t->h &&
+        (gt[i].handle > 0 || gt[i].fail_frame == gx_frames + 1)) return gt[i].handle;
+    int retry = i < gt_n && gt[i].handle <= 0 && gt[i].fail_frame;
     if (i < gt_n && gt[i].handle > 0) { pb_flush(); gt_destroy(gt[i].handle, gt[i].raster); }
     if (i == gt_n) {
         if (gt_n == GT_MAX) {                                  /* full: drop everything (as the sw cache does) */
@@ -203,8 +208,11 @@ static int gx_texture(const Tex *t)
         }
         if (gt[i].handle > 0) gt_destroy(gt[i].handle, gt[i].raster);
         gt[i].handle = 0;
+        gt[i].fail_frame = gx_frames + 1;
         return 0;
     }
+    gt[i].fail_frame = 0;
+    if (retry) gx_tex_retry_ok++;
     gx_tex_made++;
     t_tex += TNOW() - tt0;
     return gt[i].handle;
@@ -222,7 +230,7 @@ static const Tex *tex_fast(uint32_t raster, int *handle)
 {
     if (!raster) { *handle = 0; return NULL; }
     const Tex *t = lt_tex;
-    if (raster == lt_raster && t && t >= texs && t < texs + ntex && t->raster == raster && t->ok > 0 &&
+    if (raster == lt_raster && lt_handle > 0 && t && t >= texs && t < texs + ntex && t->raster == raster && t->ok > 0 &&
         t->rgba == lt_rgba && t->pix == gw(raster + 0x04) && t->pal == gw(raster + 0x08) && t->opix == gw(raster + 0x24)) {
         n_tex_fast++;
         *handle = lt_handle;
@@ -317,6 +325,16 @@ int hle_raster_open(const char *dir, int every_n, int max_n)
     {
         extern int vita_gxdbg;                               /* --gxdbg N: GXV_DBG_* (2 = sceGxmFinish -> us_gpu, A/B) */
         c.debug = (unsigned)vita_gxdbg;
+    }
+    {   /* texture pools when memory runs short (gxv.h): HLE_VITA_TEXPOOL_MAX_MB caps all pools (test switch: a short
+           run reaches the "pools full" path), HLE_VITA_TEX_FLOOR_MB keeps that much main memory free (0 / unset: off) */
+        const char *e = getenv("HLE_VITA_TEXPOOL_MAX_MB");
+        if (e && *e) c.tex_pool_max_bytes = (unsigned)atoi(e) << 20;
+        e = getenv("HLE_VITA_TEX_FLOOR_MB");
+        if (e && *e) c.tex_lpddr_floor_bytes = (unsigned)atoi(e) << 20;
+        if (c.tex_pool_max_bytes || c.tex_lpddr_floor_bytes)
+            LOG("vita screen: texture pools capped at %u MB, main memory floor %u MB\n", c.tex_pool_max_bytes >> 20,
+                c.tex_lpddr_floor_bytes >> 20);
     }
     int rc = gxv_init(&c);
 #ifdef VITA_GXV_V16
@@ -754,10 +772,11 @@ int hle_raster_frame_end(uint64_t flip, const char *tag)
                         (double)(s.us_tex - p.us_tex) / n / 1000.0);
 #ifdef VITA_GXV_V14
                 if (f0 || gx_frames > 64)   /* gxv v1.4 texture pools: CDRAM first, LPDDR when CDRAM is full */
-                    LOG("vita prof tex: live %u, %u KB used, %u pools (cdram %u KB lpddr %u KB); first fail rc %d at frame %u; "
+                    LOG("vita prof tex: live %u, %u KB used, %u pools (cdram %u KB lpddr %u KB); first fail rc %d at frame %u, "
+                        "fails %u, pools refused %u, updates that waited for the GPU %u; "
                         "displayqueue %.2f ms/frame, vblanks/flip %.2f\n",
                         s.tex_live, s.tex_bytes >> 10, s.tex_pools, s.tex_pool_cdram >> 10, s.tex_pool_lpddr >> 10,
-                        s.first_tex_fail_rc, s.first_tex_fail_frame, (double)(s.us_dq - p.us_dq) / n / 1000.0,
+                        s.first_tex_fail_rc, s.first_tex_fail_frame, s.tex_fails, s.tex_pool_refused, s.tex_update_waits, (double)(s.us_dq - p.us_dq) / n / 1000.0,
                         s.flips > p.flips ? (double)(s.vblanks - p.vblanks) / (s.flips - p.flips) : 0.0);
                 if (f0 || gx_frames > 64)   /* gxv v1.3 frame timers, each on its own (on request of the device layer) */
                     LOG("vita prof gxv timers: begin %.2f end %.2f dq %.2f gpu %.2f cb %.2f ms/frame; flips +%u vblanks +%u; "
@@ -780,8 +799,9 @@ int hle_raster_frame_end(uint64_t flip, const char *tag)
                 hle_plat_log_flush();                /* the 64 KB log buffer out every ~64 frames (HOME kills) */
                 {
                     extern const char *vita_mem_line(void);
-                    LOG("vita prof mem: %s; tex made %llu failed %llu; w3d tex cache hit %llu miss %llu\n", vita_mem_line(),
-                        (unsigned long long)gx_tex_made, (unsigned long long)gx_tex_fail, (unsigned long long)n_vc_hit, (unsigned long long)n_vc_miss);
+                    LOG("vita prof mem: %s; tex made %llu failed %llu (made on a retry %llu); w3d tex cache hit %llu miss %llu\n",
+                        vita_mem_line(), (unsigned long long)gx_tex_made, (unsigned long long)gx_tex_fail,
+                        (unsigned long long)gx_tex_retry_ok, (unsigned long long)n_vc_hit, (unsigned long long)n_vc_miss);
                     static uint64_t q0[9];
                     double nf = (double)(gx_frames + 1 - f0);
                     if (nf < 1) nf = 1;

@@ -70,6 +70,11 @@ typedef struct GxvConfig {
 	 * (SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE): display buffers, readback and guest coordinates are unchanged;
 	 * the depth/stencil surface holds N samples per pixel (4x: ~8.4 MB instead of ~2.1 MB). */
 	unsigned msaa;
+	/* texture pools when memory runs short (0 = off, the v1.4 behaviour): tex_pool_max_bytes caps the bytes of all
+	 * pools (a test switch: a short run then reaches the "pools full" branch that otherwise takes hours of play);
+	 * tex_lpddr_floor_bytes keeps that much main memory free when a pool falls back from CDRAM to main memory (the
+	 * GPU driver takes render targets and other blocks from the same budget, and refuses them first) */
+	unsigned tex_pool_max_bytes, tex_lpddr_floor_bytes;
 } GxvConfig;
 enum { GXV_DBG_NO_VSYNC = 1,    /* display callback does not wait for vblank (tearing; measurement only) */
 	GXV_DBG_FINISH = 2,         /* sceGxmFinish after each scene: us_gpu = pure GPU time of the frame (measurement only) */
@@ -97,6 +102,10 @@ typedef struct GxvStats {
 	unsigned msaa, depth_bytes;   /* v1.6: active samples per pixel (1, 2, 4) and depth/stencil surface bytes */
 	unsigned tex_live_p8, tex_live_p4;   /* v1.9: live palette textures (included in tex_live) */
 	unsigned rt_scenes, rt_live;         /* v1.10: render-to-texture scenes begun (= frame splits), live render textures */
+	/* every texture memory failure (first_tex_fail_* keeps only the first), pools refused by the cap or the floor,
+	 * updates of a texture the GPU still read that waited for the GPU because no new memory was left (written in
+	 * place instead of dropped) */
+	unsigned tex_fails, tex_pool_refused, tex_update_waits;
 } GxvStats;
 
 int gxv_init(const GxvConfig *cfg);
