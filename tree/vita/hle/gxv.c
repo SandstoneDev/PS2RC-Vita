@@ -69,6 +69,7 @@ static struct {
 	unsigned nfr;
 	unsigned defer_frame[MAXDEFER];
 	unsigned ndefer;
+	unsigned pool_fail_frame;   /* frame + 1 of the last failed pool_add: no new attempt until the next frame */
 	volatile unsigned int *notif;   /* GPU writes frame+1 after the frame's fragment work is done */
 	unsigned arena_slice, arena_end;
 	struct { int active, prim; GxvState s; void *texbase, *palbase; SceGxmTexture tex; GxvVert *start; unsigned n; } B;
@@ -294,6 +295,7 @@ static void wait_completed(unsigned n)
 static void note_tex_fail(int rc)
 {
 	if (!G.st.first_tex_fail_rc) { G.st.first_tex_fail_rc = rc; G.st.first_tex_fail_frame = G.frame; }
+	G.st.tex_fails++;
 }
 
 /* v1.4 texture pools: a free list of (pool, off, size) ranges, first fit, coalescing frees */
@@ -317,15 +319,37 @@ static int fr_insert(int pool, unsigned off, unsigned size)
 	}
 	return 0;
 }
+/* main memory left for everything else if size more is taken (sceKernelGetFreeMemorySize: the user main budget) */
+static int main_free_after(unsigned size, unsigned floor)
+{
+	SceKernelFreeMemorySizeInfo fi;
+	fi.size = sizeof fi;
+	if (sceKernelGetFreeMemorySize(&fi) < 0) return 1;   /* unknown: do not refuse */
+	return (long long)fi.size_user - (long long)ALIGN(size, 4 * 1024) >= (long long)floor;
+}
 static int pool_add(unsigned need)
 {
 	if (G.npool >= MAXPOOL) return -8;
+	if (G.pool_fail_frame == G.frame + 1) return -11;   /* failed this frame already: no system call per texture */
 	unsigned chunk = G.cfg.tex_pool_bytes ? G.cfg.tex_pool_bytes : (16u << 20);
 	unsigned size = need > chunk ? need : chunk;
+	if (G.cfg.tex_pool_max_bytes) {                       /* test cap: the pools together stay under it */
+		unsigned have = G.st.tex_pool_cdram + G.st.tex_pool_lpddr, cap = G.cfg.tex_pool_max_bytes;
+		if (have >= cap || cap - have < ALIGN(need, 256 * 1024)) {
+			G.st.tex_pool_refused++; G.pool_fail_frame = G.frame + 1; return -10;
+		}
+		if (size > cap - have) size = cap - have;
+	}
 	Block *b = &G.pool[G.npool];
 	int cd = 1, r = block_alloc(b, SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, size, K_GPU);
-	if (r < 0) { cd = 0; r = block_alloc(b, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size, K_GPU); }
-	if (r < 0) { b->uid = -1; return r; }
+	if (r < 0) {
+		cd = 0;
+		if (G.cfg.tex_lpddr_floor_bytes && !main_free_after(size, G.cfg.tex_lpddr_floor_bytes)) {
+			G.st.tex_pool_refused++; G.pool_fail_frame = G.frame + 1; b->uid = -1; return -12;
+		}
+		r = block_alloc(b, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size, K_GPU);
+	}
+	if (r < 0) { b->uid = -1; G.pool_fail_frame = G.frame + 1; return r; }
 	G.pool_cdram[G.npool] = cd;
 	if (cd) G.st.tex_pool_cdram += b->size; else G.st.tex_pool_lpddr += b->size;
 	G.st.tex_pools = ++G.npool;
@@ -698,6 +722,19 @@ static void defer_block(TexMem *b)
 	else { sceGxmFinish(G.ctx); tm_free(b); }
 }
 
+/* an update of a texture the GPU may still read takes a new generation; when the pools have no room for one, wait
+   for the frames that read it and write in place, instead of dropping the update (a texture that stays stale until
+   its next change is the same silent failure as a missing one). Not for a texture of the frame being recorded: its
+   draws are not submitted yet. Returns 1 when the GPU is done with it. */
+static int wait_gpu_done(Tex *t)
+{
+	if (G.in_frame && t->last_frame >= G.frame) return 0;
+	wait_completed(t->last_frame + 1);
+	G.st.tex_update_waits++;
+	t->last_frame = ~0u;
+	return 1;
+}
+
 int gxv_tex_update(int h, const void *rgba8, unsigned pitch)
 {
 	if (h <= 0 || h >= MAXTEX || !G.tex[h].live || !rgba8 || G.tex[h].rt || G.tex[h].alias) return -1;   /* v1.10 */
@@ -705,12 +742,15 @@ int gxv_tex_update(int h, const void *rgba8, unsigned pitch)
 	Tex *t = &G.tex[h];
 	if (t->last_frame != ~0u && t->last_frame >= completed()) {   /* GPU may still read it (this or an in-flight frame) */
 		TexMem nb;
-		if (tm_alloc(t->stride * t->h, &nb) < 0) return -2;
-		defer_block(&t->mem);
-		t->mem = nb;
-		if (sceGxmTextureInitLinear(&t->t, t->mem.base, tex_gxm_fmt(t->fmt), t->w, t->h, 0) < 0) return -3;
-		if (t->fmt != GXV_TEX_RGBA8 && sceGxmTextureSetPalette(&t->t, t->pal.base) < 0) return -3;   /* v1.9: keep palette */
-		t->last_frame = ~0u;
+		if (tm_alloc(t->stride * t->h, &nb) < 0) {
+			if (!wait_gpu_done(t)) return -2;   /* no memory for a new generation: in place once the GPU is done */
+		} else {
+			defer_block(&t->mem);
+			t->mem = nb;
+			if (sceGxmTextureInitLinear(&t->t, t->mem.base, tex_gxm_fmt(t->fmt), t->w, t->h, 0) < 0) return -3;
+			if (t->fmt != GXV_TEX_RGBA8 && sceGxmTextureSetPalette(&t->t, t->pal.base) < 0) return -3;   /* v1.9: keep palette */
+			t->last_frame = ~0u;
+		}
 	}
 	unsigned rb = tex_row_bytes(t->fmt, t->w);
 	for (unsigned y = 0; y < t->h; y++)
@@ -728,10 +768,13 @@ int gxv_tex_palette(int h, const uint32_t *rgba8, unsigned n)
 	if (n > ne) n = ne;
 	if (t->last_frame != ~0u && t->last_frame >= completed()) {   /* GPU may still read the old palette: new generation */
 		TexMem np;
-		if (tm_alloc(ne * 4u, &np) < 0) return -2;
-		defer_block(&t->pal);
-		t->pal = np;
-		t->last_frame = ~0u;
+		if (tm_alloc(ne * 4u, &np) < 0) {
+			if (!wait_gpu_done(t)) return -2;   /* no memory for a new generation: in place once the GPU is done */
+		} else {
+			defer_block(&t->pal);
+			t->pal = np;
+			t->last_frame = ~0u;
+		}
 	}
 	memcpy(t->pal.base, rgba8, n * 4u);
 	if (n < ne) memset((uint32_t *)t->pal.base + n, 0, (ne - n) * 4u);
