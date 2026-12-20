@@ -88,6 +88,8 @@ class Options(base.Options):
         self.profile = "public"                                # the pack's build profile the Vita one builds on
         self.stage_disc = kw.get("stage_disc", True)
         self.debug_prefix_map = kw.get("debug_prefix_map")    # developer: reproduce another build's DWARF paths
+        self.pgo_generate = bool(kw.get("pgo_generate"))       # GCC PGO: training build / counts of training runs
+        self.pgo_use = list(kw.get("pgo_use") or [])
 
 
 class VitaConversion(base.Conversion):
@@ -131,6 +133,11 @@ class VitaConversion(base.Conversion):
             raise ConvertError("options", "no Vita profile %r (have: %s)" % (o.vprofile,
                                                                            ", ".join(self.vpack["profile"])))
         self.vp = self.vpack["profile"][o.vprofile]
+        if o.pgo_generate and o.pgo_use:
+            raise ConvertError("options", "--pgo-generate and --pgo-use exclude each other")
+        for f in o.pgo_use:
+            if not os.path.isfile(f):
+                raise ConvertError("options", "--pgo-use: no file %s" % f)
         if self.vp.get("private") and not o.private:
             raise ConvertError("options", "Vita profile %s needs --private-inputs (developer inputs that are never "
                                "shipped)" % o.vprofile)
@@ -180,6 +187,12 @@ class VitaConversion(base.Conversion):
                                    os.path.join(self.work, "logs", "build"), private=o.private, jobs=o.jobs)
         self.vb.link_cfg = self.vpack["link"]
         self.vb.debug_prefix_map = o.debug_prefix_map
+        if o.pgo_generate:
+            self.vb.pgo = ("generate",)
+            p.warn("PGO training build: instrumented and slower; end each training run through the runtime's exit "
+                   "(--max-seconds N in args.txt), then copy <data root>pgo.bin to this PC for --pgo-use")
+        elif o.pgo_use:
+            self.vb.pgo = ("use", [os.path.abspath(f) for f in o.pgo_use])
         os.makedirs(os.path.join(self.work, "logs", "build"), exist_ok=True)
         try:
             self._prepare_vita()

@@ -35,6 +35,7 @@ static int vita_clock = 1;                   /* --clock 0|1: set the user-mode m
 #include "svc_pad.h"                                       /* the pad service (unmodified) */
 #include "svc_life.h"
 #include "vita_sampler.h"
+#include "vita_pgo.h"                               /* PGO training build: counts written at exit */
 #include "vita_cpuload.h"                            /* per-core / per-thread load */                             /* g_cur_fn sampler */
 
 #ifndef VITA_ROOT                                    /* the data root (a development build may set its own) */
@@ -513,6 +514,12 @@ __attribute__((noinline)) void hle_alias_check(uint32_t a) { (void)a; }
 void hle_plat_exit(int code)
 {
     hle_disc_usage_dump(disc_usage_path);
+    {   /* a PGO training build (converter --pgo generate) writes its counts; every other build: nothing (0 units) */
+        unsigned long bytes;
+        int units = vita_pgo_dump(VITA_ROOT "pgo.bin", &bytes);
+        if (units) LOG("PGO: %d units, %lu bytes of .gcda data -> %spgo.bin%s\n", units, bytes, VITA_ROOT,
+                       units < 0 ? " (WRITE ERROR)" : "");
+    }
     if (logf_) { fflush(logf_); fclose(logf_); logf_ = NULL; }
     sceKernelExitProcess(code);
     for (;;) sceKernelDelayThread(1000000);
